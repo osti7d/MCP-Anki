@@ -25,4 +25,4 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/osti7d/mcp-anki:0.5.0-mcp.1
+          tags: ghcr.io/osti7d/mcp-anki:0.5.0-mcp.2
