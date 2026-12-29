@@ -191,8 +191,21 @@ Then reference the stored file in a note field with `[sound:sky_us.ogg]`.
 #### Sync with AnkiWeb
 
 MCP writes are local. At the end of a lesson, call `sync()` explicitly.
-The MCP default stops before any full upload or download. Only use
-`allow_full_sync=true` after backing up both sides and approving the direction.
+The MCP default and automatic sync stop before any full transfer. The error
+names the backend requirement and the only direction supported by this server.
+Back up both sides and obtain explicit approval for that direction before proceeding.
+
+| Requirement | Manual MCP call | Effect |
+| --- | --- | --- |
+| FULL_UPLOAD | `sync(full_sync_direction="upload")` | Seed an empty remote collection |
+| FULL_DOWNLOAD | `sync(full_sync_direction="download")` | Replace local data from remote |
+| FULL_SYNC | `sync(full_sync_direction="download")` | Resolve a conflict by replacing local data, unless strict mode blocks it |
+
+Downloads can erase unsynced reviews. Upload approval never authorizes a download.
+The old blanket boolean is unsupported. Never switch directions automatically.
+`ANKICONNECT_FAIL_ON_FULL_SYNC_CONFLICT=true` blocks conflict downloads even with
+explicit download approval. The direction parameter only gates full transfers.
+
 A normal merge can still resolve edits to the same note. REST retains the
 existing policy below. For a single long-running MCP CLI process, opt in with
 `ANKICONNECT_MCP_AUTO_SYNC=true` after verifying your persistent collection

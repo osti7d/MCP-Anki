@@ -54,7 +54,7 @@ def init_wrapper() -> None:
         if not cfg.ANKIWEB_USER or not cfg.ANKIWEB_PASS:
             wrapper.close()
             raise ValueError("MCP_AUTO_SYNC requires AnkiWeb credentials")
-        _auto = AutoSync(_review_lock, lambda: wrapper.sync_to_ankiweb(allow_full_sync=False))
+        _auto = AutoSync(_review_lock, lambda: wrapper.sync_to_ankiweb(full_sync_direction=None))
         _auto.worker.start()
     atexit.register(close_wrapper)
     signal.signal(signal.SIGTERM, _signal_handler)
@@ -453,11 +453,14 @@ def export_package(deck: str, path: str, include_sched: bool = False) -> bool:
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)
 @_serialized
-def sync(allow_full_sync: bool = False) -> SyncResult:
+def sync(full_sync_direction: Literal["upload", "download"] | None = None) -> SyncResult:
     """Sync collection with AnkiWeb. Normal sync only by default.
 
-    Only set allow_full_sync after explicit approval for one-way transfer.
-    A full download can replace local changes. On error inspect history
+    Only after explicit direction-specific approval and verified backups:
+    FULL_UPLOAD takes full_sync_direction="upload". FULL_DOWNLOAD and
+    FULL_SYNC (conflict) require "download" and can erase unsynced reviews.
+    Strict conflict policy still applies. Never infer approval from an error.
+    On error inspect history
     before retrying any write.
 
     Returns a structured SyncResult describing the collection outcome —
@@ -470,8 +473,10 @@ def sync(allow_full_sync: bool = False) -> SyncResult:
     construction never has remote data to lose) — this seeds a fresh
     sync account with the local collection.
     """
+    if full_sync_direction not in (None, "upload", "download"):
+        raise ValueError("Expected explicit upload or download direction")
     with _review_lock:
-        return get_anki_wrapper().sync_to_ankiweb(allow_full_sync=allow_full_sync)
+        return get_anki_wrapper().sync_to_ankiweb(full_sync_direction=full_sync_direction)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)

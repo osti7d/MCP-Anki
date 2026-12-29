@@ -12,8 +12,9 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable
+from enum import Enum, auto
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from anki.collection import Collection, StripHtmlMode
 from anki.cards import CardId
@@ -40,6 +41,10 @@ from anki_connect_server.types import CardTemplateInput, JsonObject, JsonValue
 logger = logging.getLogger(__name__)
 
 type SyncProgressCallback = Callable[[str], None]
+
+
+class _LegacyPolicy(Enum):
+    REST = auto()
 
 
 class AnkiWrapper:
@@ -264,7 +269,9 @@ class AnkiWrapper:
         endpoint: str | None = None,
         *,
         progress: SyncProgressCallback | None = None,
-        allow_full_sync: bool = True,
+        full_sync_direction: Literal["upload", "download"]
+        | _LegacyPolicy
+        | None = _LegacyPolicy.REST,
     ) -> SyncResult:
         if not self._sync_lock.acquire(blocking=False):
             raise SyncError("A synchronization is already in progress")
@@ -293,15 +300,22 @@ class AnkiWrapper:
             if result.new_endpoint:
                 auth.endpoint = result.new_endpoint
 
-            if not allow_full_sync and result.required in (
-                SyncCollectionResponse.FULL_SYNC,
-                SyncCollectionResponse.FULL_UPLOAD,
-                SyncCollectionResponse.FULL_DOWNLOAD,
-            ):
-                raise FullSyncRequiredError(
-                    "One-way sync required. Stopped before full transfer. "
-                    "Back up both collections and obtain explicit approval before proceeding."
-                )
+            # Only legacy wrapper/REST callers omit this argument. MCP always
+            # supplies a validated direction or None, including background jobs.
+            requirements = {
+                SyncCollectionResponse.FULL_UPLOAD: ("FULL_UPLOAD", "upload"),
+                SyncCollectionResponse.FULL_DOWNLOAD: ("FULL_DOWNLOAD", "download"),
+                SyncCollectionResponse.FULL_SYNC: ("FULL_SYNC", "download"),
+            }
+            requirement = requirements.get(result.required)
+            if requirement is not None and full_sync_direction is not _LegacyPolicy.REST:
+                name, direction = requirement
+                if full_sync_direction != direction:
+                    raise FullSyncRequiredError(
+                        f"{name} requires {direction}. Stopped before full transfer. "
+                        "A download replaces local data including unsynced reviews. "
+                        "Back up both sides and obtain explicit approval for that direction."
+                    )
 
             # sync_collection() returns FULL_SYNC when incompatible changes
             # require a one-way full replacement. In the default mode we

@@ -31,9 +31,9 @@ def test_pair(a, b):
     use = m.set_wrapper_for_test
     use(a)
     m.add_note("Default", "Basic", {"Front": "baseline", "Back": "old"})
-    print("seed", m.sync(allow_full_sync=True).collection)
+    print("seed", m.sync(full_sync_direction="upload").collection)
     use(b)
-    print("clone", m.sync(allow_full_sync=True).collection)
+    print("clone", m.sync(full_sync_direction="download").collection)
     assert m.find_cards("Front:baseline")
     use(a)
     did = m.create_deck("Tutor")
@@ -46,7 +46,9 @@ def test_pair(a, b):
     use(b)
     assert not m.find_cards("Front:probe")
     use(a)
-    worker = AutoSync(m._review_lock, lambda: a.sync_to_ankiweb(allow_full_sync=False), quiet=0.1)
+    worker = AutoSync(
+        m._review_lock, lambda: a.sync_to_ankiweb(full_sync_direction=None), quiet=0.1
+    )
     with patch.object(m, "_auto", worker):
         worker.worker.start()
         try:
@@ -96,9 +98,24 @@ def test_pair(a, b):
         m.answer_card(blocked["cardId"], 3, blocked["reps"], blocked["review_token"])
     assert snapshot(blocked["cardId"]) == original
     print("Queue mismatch rejected with unchanged history")
+    # Review a card already present on both clients, then force schema divergence.
+    top = m.get_next_card(1)
+    target = top["cardId"]
+    assert target in b.find_cards("deck:Default")
+    assert m.answer_card(target, 3, top["reps"], top["review_token"])
+    pending = snapshot(target)
+    assert pending[0][0] == 1
+    assert len(pending[1]) == 1
+    assert m.get_reviews_of_cards([target])[target][0]["usn"] == -1
     m.model_add_field("Basic", "LabField")
-    with pytest.raises(SyncError, match="One-way sync required"):
-        m.sync()
+    for direction in (None, "upload"):
+        with pytest.raises(SyncError, match="FULL_SYNC requires download"):
+            m.sync(full_sync_direction=direction)
+        assert snapshot(target) == pending
+        assert m.get_reviews_of_cards([target])[target][0]["usn"] == -1
+    a._reopen_collection()
+    assert snapshot(target) == pending
+    print("PASS: pending review preserved after conflict and upload-only approval")
     assert snapshot(cid) == before
     use(b)
     assert "LabField" not in m.get_model_field_names("Basic")

@@ -23,7 +23,7 @@ SERVER_INSTRUCTIONS = (
     "Store new binary media before referencing its filename in a field. The "
     "sync tool synchronizes collection data with AnkiWeb; wait for its final "
     "result before claiming synchronization completed. MCP sync stops before one-way "
-    "transfers by default. Only enable full sync with explicit approval. Only perform state-changing operations when the "
+    "transfers by default. Require explicit approval for the exact full_sync_direction. Never switch directions. Only perform state-changing operations when the "
     "user has requested them, and report returned IDs and failures. Import, "
     "export, and AnkiWeb sync interact with resources outside the collection; "
     "verify their paths, scope, and intended direction first."
