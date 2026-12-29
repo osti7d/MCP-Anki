@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 from fastmcp import FastMCP
 
 from anki_connect_server.anki_wrapper import AnkiWrapper
+from anki_connect_server.auto_sync import AutoSync
 from anki_connect_server.config import get_config
 from anki_connect_server.sync import MediaSyncResult, SyncResult
 from anki_connect_server.tool_metadata import (
@@ -26,6 +27,7 @@ from anki_connect_server.types import JsonObject, JsonValue, NoteInput
 
 _anki_wrapper: AnkiWrapper | None = None
 _review_lock = threading.RLock()
+_auto: AutoSync | None = None
 
 
 def _serialized[**P, T](func: Callable[P, T]) -> Callable[P, T]:
@@ -45,7 +47,15 @@ def get_anki_wrapper() -> AnkiWrapper:
 
 
 def init_wrapper() -> None:
-    get_anki_wrapper()
+    global _auto
+    wrapper = get_anki_wrapper()
+    cfg = get_config()
+    if cfg.MCP_AUTO_SYNC and _auto is None:
+        if not cfg.ANKIWEB_USER or not cfg.ANKIWEB_PASS:
+            wrapper.close()
+            raise ValueError("MCP_AUTO_SYNC requires AnkiWeb credentials")
+        _auto = AutoSync(_review_lock, lambda: wrapper.sync_to_ankiweb(full_sync_direction=None))
+        _auto.worker.start()
     atexit.register(close_wrapper)
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
@@ -57,7 +67,10 @@ def _signal_handler(signum: int, frame: Any) -> None:
 
 
 def close_wrapper() -> None:
-    global _anki_wrapper
+    global _anki_wrapper, _auto
+    if _auto is not None:
+        _auto.stop()
+        _auto = None
     if _anki_wrapper is not None:
         _anki_wrapper.close()
         _anki_wrapper = None
@@ -190,7 +203,10 @@ def add_note(
     }
     if tags:
         note["tags"] = tags
-    return get_anki_wrapper().add_note(cast(JsonObject, note))
+    note_id = get_anki_wrapper().add_note(cast(JsonObject, note))
+    if note_id is not None and _auto is not None:
+        _auto.changed()
+    return note_id
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -437,8 +453,15 @@ def export_package(deck: str, path: str, include_sched: bool = False) -> bool:
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)
 @_serialized
-def sync() -> SyncResult:
-    """Sync collection with AnkiWeb.
+def sync(full_sync_direction: Literal["upload", "download"] | None = None) -> SyncResult:
+    """Sync collection with AnkiWeb. Normal sync only by default.
+
+    Only after explicit direction-specific approval and verified backups:
+    FULL_UPLOAD takes full_sync_direction="upload". FULL_DOWNLOAD and
+    FULL_SYNC (conflict) require "download" and can erase unsynced reviews.
+    Strict conflict policy still applies. Never infer approval from an error.
+    On error inspect history
+    before retrying any write.
 
     Returns a structured SyncResult describing the collection outcome —
     "no_changes" means both sides were already in step, "merged" means
@@ -450,8 +473,10 @@ def sync() -> SyncResult:
     construction never has remote data to lose) — this seeds a fresh
     sync account with the local collection.
     """
+    if full_sync_direction not in (None, "upload", "download"):
+        raise ValueError("Expected explicit upload or download direction")
     with _review_lock:
-        return get_anki_wrapper().sync_to_ankiweb()
+        return get_anki_wrapper().sync_to_ankiweb(full_sync_direction=full_sync_direction)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)
@@ -465,7 +490,10 @@ def sync_media() -> MediaSyncResult:
 @_serialized
 def get_sync_status() -> JsonObject:
     """Get sync status from AnkiWeb."""
-    return get_anki_wrapper().sync_status()
+    status = get_anki_wrapper().sync_status()
+    if _auto is not None:
+        status["auto_sync"] = dict(_auto.status)
+    return status
 
 
 def _review_token(wrapper: AnkiWrapper, card: JsonObject, card_id: int) -> str:
@@ -495,7 +523,10 @@ def answer_card(
             raise ValueError("Stale review state; refresh card before answering")
         if _review_token(wrapper, cards[0], card_id) != review_token:
             raise ValueError("Stale review token; refresh card before answering")
-        return wrapper.answer_cards([{"cardId": card_id, "ease": ease}])[0]
+        saved = wrapper.answer_cards([{"cardId": card_id, "ease": ease}])[0]
+        if saved and _auto is not None:
+            _auto.changed()
+        return saved
 
 
 @mcp.tool(annotations=READ_ONLY)
