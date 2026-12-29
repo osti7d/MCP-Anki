@@ -660,11 +660,16 @@ def test_missing_status_is_not_no_changes(patched_config):
 
 
 @pytest.mark.timeout(60)
-def test_loopback_sync_preserves_pending_review():
+def test_loopback_sync_tutor_roundtrip_and_pending_review():
     """Run the isolated two-client regression in both CI Python jobs."""
     import subprocess
     import sys
     from pathlib import Path
 
     script = Path(__file__).resolve().parents[1] / "e2e" / "check_mcp_sync.py"
-    subprocess.run([sys.executable, str(script)], check=True, timeout=50)  # noqa: S603
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)], check=True, timeout=50, stdout=subprocess.PIPE, text=True
+    )
+    assert "PASS: bidirectional off-queue" in result.stdout
+    assert "PASS: pending review preserved" in result.stdout
+    assert "PASS: schema conflict stopped" in result.stdout

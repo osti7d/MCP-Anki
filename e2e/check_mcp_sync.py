@@ -36,12 +36,17 @@ def test_pair(a, b):
     print("clone", m.sync(full_sync_direction="download").collection)
     assert m.find_cards("Front:baseline")
     use(a)
-    did = m.create_deck("Tutor")
+    m.create_deck("Tutor")
     m.add_note("Tutor", "Basic", {"Front": "probe", "Back": "example"})
     cid = m.find_cards("Front:probe")[0]
-    card = m.get_cards_info([cid])[0]
+    assert m.get_next_card(1)["cardId"] != cid
+    card = m.get_tutor_card(cid)
     assert m.answer_card(cid, 4, card["reps"], card["review_token"])
+    with pytest.raises(ValueError, match="Stale"):
+        m.answer_card(cid, 4, card["reps"], card["review_token"])
     before = snapshot(cid)
+    assert len(before[1]) == 1
+    assert before[1][0][1] == 4
     print("off-queue", before, "status", m.get_sync_status())
     use(b)
     assert not m.find_cards("Front:probe")
@@ -75,9 +80,9 @@ def test_pair(a, b):
     assert snapshot(cid) == before
     assert m.get_reviews_of_cards([cid])[cid][0]["usn"] >= 0
     m.add_note("Tutor", "Basic", {"Front": "reverse", "Back": "other"})
-    card = m.get_next_card(did)
-    assert card["cardId"] == m.find_cards("Front:reverse")[0]
-    rid = card["cardId"]
+    rid = m.find_cards("Front:reverse")[0]
+    assert m.get_next_card(1)["cardId"] != rid
+    card = m.get_tutor_card(rid)
     assert m.answer_card(rid, 3, card["reps"], card["review_token"])
     other = snapshot(rid)
     print("B publishes", m.sync().collection)
@@ -88,16 +93,40 @@ def test_pair(a, b):
     assert snapshot(cid) == before
     print("reverse", other, "status", m.get_sync_status())
     assert m.sync().collection.outcome == "no_changes"
-    m.add_note("Tutor", "Basic", {"Front": "blocked", "Back": "example"})
-    blocked = m.get_cards_info(m.find_cards("Front:blocked"))[0]
-    assert m.get_next_card(1)["cardId"] != blocked["cardId"]
-    from anki.errors import InvalidInput
-
-    original = snapshot(blocked["cardId"])
-    with pytest.raises(InvalidInput, match="not at top of queue"):
-        m.answer_card(blocked["cardId"], 3, blocked["reps"], blocked["review_token"])
-    assert snapshot(blocked["cardId"]) == original
-    print("Queue mismatch rejected with unchanged history")
+    # Advance only the disposable fixture's due timestamp, keeping real history.
+    learning = a.col.get_card(rid)
+    assert learning.queue in (1, 3)  # may cross the scheduler day boundary
+    learning.due = int(time.time()) - 1 if learning.queue == 1 else a.col.sched.today
+    a.col.update_card(learning)
+    assert m.get_next_card(1)["cardId"] != rid
+    card = m.get_tutor_card(rid)
+    assert m.answer_card(rid, 4, card["reps"], card["review_token"])
+    advanced = snapshot(rid)
+    assert len(advanced[1]) == 2
+    assert advanced[1][:1] == other[1]
+    a._reopen_collection()
+    assert snapshot(rid) == advanced
+    m.sync()
+    use(b)
+    m.sync()
+    b._reopen_collection()
+    assert snapshot(rid) == advanced
+    review = b.col.get_card(rid)
+    assert review.queue == 2
+    review.due = b.col.sched.today
+    b.col.update_card(review)
+    assert m.get_next_card(1)["cardId"] != rid
+    card = m.get_tutor_card(rid)
+    assert m.answer_card(rid, 2, card["reps"], card["review_token"])
+    final = snapshot(rid)
+    assert len(final[1]) == 3
+    assert final[1][:2] == advanced[1]
+    m.sync()
+    use(a)
+    m.sync()
+    a._reopen_collection()
+    assert snapshot(rid) == final
+    print("PASS: bidirectional off-queue new, learning and review history", final)
     # Review a card already present on both clients, then force schema divergence.
     top = m.get_next_card(1)
     target = top["cardId"]

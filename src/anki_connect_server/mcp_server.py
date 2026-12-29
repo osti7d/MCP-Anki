@@ -1,6 +1,8 @@
 import atexit
 import hashlib
+import hmac
 import json
+import secrets
 import signal
 import sys
 import threading
@@ -23,10 +25,12 @@ from anki_connect_server.tool_metadata import (
     READ_ONLY,
     SERVER_INSTRUCTIONS,
 )
+from anki_connect_server.tutor import check_eligible, grade_selected
 from anki_connect_server.types import JsonObject, JsonValue, NoteInput
 
 _anki_wrapper: AnkiWrapper | None = None
 _review_lock = threading.RLock()
+_queue_key = secrets.token_bytes(32)
 _auto: AutoSync | None = None
 
 
@@ -499,8 +503,32 @@ def get_sync_status() -> JsonObject:
 def _review_token(wrapper: AnkiWrapper, card: JsonObject, card_id: int) -> str:
     history = wrapper.get_reviews_of_cards([card_id])[card_id]
     latest = max((int(cast(int, row["id"])) for row in history), default=0)
-    state = [card_id, latest, card.get("reps"), card.get("due"), card.get("queue")]
+    state = [
+        card_id,
+        latest,
+        *(card.get(k) for k in ("reps", "due", "queue", "interval", "deckName", "type")),
+    ]
     return hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
+def _queue_token(state_token: str, deck_id: int) -> str:
+    """Only the native queue head receives a deck-bound scheduled token."""
+    return hmac.digest(_queue_key, f"{deck_id}:{state_token}".encode(), "sha256").hex()
+
+
+@mcp.tool(annotations=READ_ONLY)
+@_serialized
+def get_tutor_card(card_id: int) -> JsonObject:
+    """Fetch a tutor-selected card with original reps and review_token.
+
+    Ineligible cards raise an error. Recheck at submission. Do not retry
+    a rejected answer or submit a contextual exercise as a scheduled review.
+    """
+    from anki.cards import CardId
+
+    wrapper = get_anki_wrapper()
+    check_eligible(wrapper.col, wrapper.col.get_card(CardId(card_id)))
+    return get_cards_info([card_id])[0]
 
 
 @mcp.tool(annotations=DESTRUCTIVE_WRITE)
@@ -510,6 +538,7 @@ def answer_card(
 ) -> bool:
     """Record a native Anki review: 1=Again, 2=Hard, 3=Good, 4=Easy.
 
+    For free selection, use get_tutor_card before testing. Anki determines limits.
     Pass the original reps and review_token from the card. Stale reviews are rejected.
     Only call after the learner answers. This changes scheduling and review
     history. Do not retry blindly; sync separately to publish the review.
@@ -521,9 +550,31 @@ def answer_card(
         cards = wrapper.cards_info([card_id])
         if not cards or cards[0].get("reps") != expected_reps:
             raise ValueError("Stale review state; refresh card before answering")
-        if _review_token(wrapper, cards[0], card_id) != review_token:
+        state = _review_token(wrapper, cards[0], card_id)
+        scheduled = review_token == _queue_token(state, wrapper.col.decks.get_current_id())
+        if not scheduled and state != review_token:
             raise ValueError("Stale review token; refresh card before answering")
-        saved = wrapper.answer_cards([{"cardId": card_id, "ease": ease}])[0]
+        from anki.cards import CardId
+        from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
+
+        scheduler = wrapper.col.sched
+        if not isinstance(scheduler, Scheduler):
+            raise RuntimeError("Native scheduler unavailable")
+        head = scheduler.get_queued_cards(fetch_limit=1).cards
+        selected = wrapper.col.get_card(CardId(card_id))
+        at_head = bool(head) and head[0].card.id == card_id
+        # Anki applies the active deck's own parent-limit policy for scheduled
+        # study. A free selection never inherits that policy by reaching the head.
+        if scheduled:
+            if not at_head:
+                raise ValueError("Stale review queue; fetch the next card again")
+        else:
+            check_eligible(wrapper.col, selected)
+        if at_head:
+            saved = wrapper.answer_cards([{"cardId": card_id, "ease": ease}])[0]
+        else:
+            grade_selected(wrapper.col, selected, ease)
+            saved = True
         if saved and _auto is not None:
             _auto.changed()
         return saved
@@ -584,10 +635,13 @@ def get_review_queue(deck_id: int, limit: int = 1) -> JsonObject:
         if not isinstance(scheduler, Scheduler):
             raise RuntimeError("Native scheduler unavailable")
         queue = scheduler.get_queued_cards(fetch_limit=limit)
+        cards = get_cards_info([entry.card.id for entry in queue.cards])
+        if cards:
+            cards[0]["review_token"] = _queue_token(cast(str, cards[0]["review_token"]), deck_id)
         return cast(
             JsonObject,
             {
-                "cards": get_cards_info([entry.card.id for entry in queue.cards]),
+                "cards": cards,
                 "new_count": queue.new_count,
                 "learning_count": queue.learning_count,
                 "review_count": queue.review_count,
