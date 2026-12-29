@@ -1,6 +1,8 @@
 import atexit
 import hashlib
+import hmac
 import json
+import secrets
 import signal
 import sys
 import threading
@@ -28,6 +30,7 @@ from anki_connect_server.types import JsonObject, JsonValue, NoteInput
 
 _anki_wrapper: AnkiWrapper | None = None
 _review_lock = threading.RLock()
+_queue_key = secrets.token_bytes(32)
 _auto: AutoSync | None = None
 
 
@@ -508,6 +511,11 @@ def _review_token(wrapper: AnkiWrapper, card: JsonObject, card_id: int) -> str:
     return hashlib.sha256(json.dumps(state).encode()).hexdigest()
 
 
+def _queue_token(state_token: str, deck_id: int) -> str:
+    """Only the native queue head receives a deck-bound scheduled token."""
+    return hmac.digest(_queue_key, f"{deck_id}:{state_token}".encode(), "sha256").hex()
+
+
 @mcp.tool(annotations=READ_ONLY)
 @_serialized
 def get_tutor_card(card_id: int) -> JsonObject:
@@ -542,10 +550,11 @@ def answer_card(
         cards = wrapper.cards_info([card_id])
         if not cards or cards[0].get("reps") != expected_reps:
             raise ValueError("Stale review state; refresh card before answering")
-        if _review_token(wrapper, cards[0], card_id) != review_token:
+        state = _review_token(wrapper, cards[0], card_id)
+        scheduled = review_token == _queue_token(state, wrapper.col.decks.get_current_id())
+        if not scheduled and state != review_token:
             raise ValueError("Stale review token; refresh card before answering")
         from anki.cards import CardId
-        from anki.consts import QUEUE_TYPE_LRN
         from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
 
         scheduler = wrapper.col.sched
@@ -554,8 +563,12 @@ def answer_card(
         head = scheduler.get_queued_cards(fetch_limit=1).cards
         selected = wrapper.col.get_card(CardId(card_id))
         at_head = bool(head) and head[0].card.id == card_id
-        # Preserve native learn-ahead and filtered study at the queue head.
-        if not (at_head and (selected.odid or selected.queue == QUEUE_TYPE_LRN)):
+        # Anki applies the active deck's own parent-limit policy for scheduled
+        # study. A free selection never inherits that policy by reaching the head.
+        if scheduled:
+            if not at_head:
+                raise ValueError("Stale review queue; fetch the next card again")
+        else:
             check_eligible(wrapper.col, selected)
         if at_head:
             saved = wrapper.answer_cards([{"cardId": card_id, "ease": ease}])[0]
@@ -622,10 +635,13 @@ def get_review_queue(deck_id: int, limit: int = 1) -> JsonObject:
         if not isinstance(scheduler, Scheduler):
             raise RuntimeError("Native scheduler unavailable")
         queue = scheduler.get_queued_cards(fetch_limit=limit)
+        cards = get_cards_info([entry.card.id for entry in queue.cards])
+        if cards:
+            cards[0]["review_token"] = _queue_token(cast(str, cards[0]["review_token"]), deck_id)
         return cast(
             JsonObject,
             {
-                "cards": get_cards_info([entry.card.id for entry in queue.cards]),
+                "cards": cards,
                 "new_count": queue.new_count,
                 "learning_count": queue.learning_count,
                 "review_count": queue.review_count,

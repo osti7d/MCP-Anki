@@ -837,3 +837,105 @@ def test_tutor_review_limit_caps_new(api_wrapper):
     c.decks.update_config(cfg)
     with pytest.raises(ValueError, match="limit"):
         m.get_tutor_card(cid)
+
+
+@pytest.mark.parametrize("apply_parents", [False, True])
+def test_subdeck_native_head_vs_tutor(api_wrapper, apply_parents):
+    from anki_connect_server import mcp_server as m
+
+    col = api_wrapper.col
+    col.set_config("applyAllParentLimits", apply_parents)
+    did = m.create_deck("Parent::Child")
+    m.add_note("Parent::Child", "Basic", {"Front": "child", "Back": "answer"})
+    cid = m.find_cards("Front:child")[0]
+    parent = col.decks.by_name("Parent")
+    parent["newLimit"] = 0
+    col.decks.save(parent)
+    head = m.get_next_card(did)
+    original = m.get_cards_info([cid])[0]
+    with pytest.raises(ValueError, match="limit"):
+        m.get_tutor_card(cid)
+    with pytest.raises(ValueError, match="limit"):
+        m.answer_card(cid, 3, 0, cast(str, original["review_token"]))
+    assert m.get_cards_info([cid])[0] == original
+    assert m.get_reviews_of_cards([cid])[cid] == []
+    if apply_parents:
+        assert head is None
+        return
+    assert head is not None
+    assert head["cardId"] == cid
+    token = cast(str, head["review_token"])
+    assert m.answer_card(cid, 3, 0, token)
+    with pytest.raises(ValueError, match="Stale"):
+        m.answer_card(cid, 3, 0, token)
+    assert [r["ease"] for r in m.get_reviews_of_cards([cid])[cid]] == [3]
+
+
+@pytest.mark.parametrize("apply_parents", [False, True])
+def test_subdeck_tutor_rechecks_last_parent_slot(api_wrapper, apply_parents):
+    from anki_connect_server import mcp_server as m
+
+    col = api_wrapper.col
+    col.set_config("applyAllParentLimits", apply_parents)
+    did = m.create_deck("Parent::Child")
+    m.create_deck("Parent::Sibling")
+    parent = col.decks.by_name("Parent")
+    parent["newLimit"] = 1
+    col.decks.save(parent)
+    for name in ("Child", "Sibling"):
+        m.add_note(f"Parent::{name}", "Basic", {"Front": name, "Back": "answer"})
+    cid = m.find_cards("Front:Child")[0]
+    sid = m.find_cards("Front:Sibling")[0]
+    tutor = m.get_tutor_card(cid)
+    assert m.answer_card(sid, 4, 0, cast(str, m.get_tutor_card(sid)["review_token"]))
+    assert len(m.get_reviews_of_cards([sid])[sid]) == 1
+    head = m.get_next_card(did)
+    assert (head is None) == apply_parents
+    with pytest.raises(ValueError, match="limit"):
+        m.answer_card(cid, 3, 0, cast(str, tutor["review_token"]))
+    assert m.get_cards_info([cid])[0] == tutor
+    assert m.get_reviews_of_cards([cid])[cid] == []
+    if head is not None:
+        assert m.answer_card(cid, 3, 0, cast(str, head["review_token"]))
+        assert len(m.get_reviews_of_cards([cid])[cid]) == 1
+
+
+def test_native_token_rejects_changed_study_deck():
+    from anki_connect_server import mcp_server as m
+
+    did = m.create_deck("Parent::Child")
+    m.add_note("Parent::Child", "Basic", {"Front": "child", "Back": "answer"})
+    cid = m.find_cards("Front:child")[0]
+    head = m.get_next_card(did)
+    assert head is not None
+    parent = m.get_next_card(m.get_deck_names_and_ids()["Parent"])
+    assert parent is not None
+    assert parent["cardId"] == cid
+    with pytest.raises(ValueError, match="Stale"):
+        m.answer_card(cid, 3, 0, cast(str, head["review_token"]))
+    assert m.get_reviews_of_cards([cid])[cid] == []
+
+
+def test_scheduled_head_loses_last_slot_to_tutor(api_wrapper):
+    from anki_connect_server import mcp_server as m
+
+    col = api_wrapper.col
+    col.set_config("applyAllParentLimits", True)
+    did = m.create_deck("Parent::Child")
+    parent = col.decks.by_name("Parent")
+    parent["newLimit"] = 1
+    col.decks.save(parent)
+    for name in ("first", "second"):
+        m.add_note("Parent::Child", "Basic", {"Front": name, "Back": "answer"})
+    head = m.get_next_card(did)
+    assert head is not None
+    cid = cast(int, head["cardId"])
+    original = m.get_cards_info([cid])[0]
+    other = next(card for card in m.find_cards("deck:Parent") if card != cid)
+    assert m.answer_card(other, 4, 0, cast(str, m.get_tutor_card(other)["review_token"]))
+    with pytest.raises(ValueError, match="Stale review queue"):
+        m.answer_card(cid, 3, 0, cast(str, head["review_token"]))
+    assert m.get_next_card(did) is None
+    assert m.get_cards_info([cid])[0] == original
+    assert m.get_reviews_of_cards([cid])[cid] == []
+    assert len(m.get_reviews_of_cards([other])[other]) == 1

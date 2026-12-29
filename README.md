@@ -472,11 +472,11 @@ This is a **SQLite lock contention** error, not a media-sync issue — despite w
 
 ### Conversational reviews
 
-- For scheduled study, use `get_next_card(deck_id)`. Queue tools change the shared active deck.
+- For scheduled study, use `get_next_card(deck_id)`. Queue tools change the shared active deck. Only the first card from the native queue receives a scheduled token, bound to that study deck and server process. Use that exact token while the card remains first. Fetch a fresh question after deck changes or restarts.
 - For tutor selection, search with `find_cards`, then call `get_tutor_card(card_id)` **before** asking the question. This checks eligibility without switching decks. Pick another card on rejection.
 - After an actual recall, call `answer_card(card_id, ease, expected_reps, review_token)` once using the original `reps` and token. Fetch again after each answer. On a stale token or ambiguous result inspect `get_reviews_of_cards` before proceeding. Never refresh a token to replay an answer.
-- The queue head uses normal scheduled study (including native learn-ahead). Elsewhere the server uses Anki's native Grade Now for one card. Anki computes the interval and records the review. No temporary deck, rescheduling or direct review-log write is used.
-- Tutor selection can spend an available slot on a different new or due card. Capped counts for its deck and ancestors are checked again at submission. Due intraday learning is independent of the review cap. Future learning/reviews, suspended, buried and filtered cards are excluded from tutor selection. Use native scheduled study for filtered decks.
+- For scheduled study, Anki decides whether parent limits apply when opening a subdeck directly. Its queue head uses normal scheduled study (including native learn-ahead). Elsewhere the server uses Anki's native Grade Now for one card. Anki computes the interval and records the review. No temporary deck, rescheduling or direct review-log write is used.
+- Tutor selection can spend an available slot on a different new or due card. Capped counts for its deck and ancestors are checked again at submission, even when the tutor card becomes first in the queue. Tokens from `get_cards_info` also follow these stricter rules. Due intraday learning is independent of the review cap. Future learning/reviews, suspended, buried and filtered cards are excluded from tutor selection. Use native scheduled study for filtered decks.
 - MCP serializes calls within one process. Coordinate external writers separately. A successful answer is local until published by manual or configured background sync.
 
 Run `python e2e/check_mcp_sync.py` for the two-client loopback regression included in both Python CI jobs. Only disposable collections are used. The test advances fixture due dates to exercise successive stages and checks history, intervals and persistence in both directions. It does not contact production AnkiWeb.
