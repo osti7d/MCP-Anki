@@ -706,3 +706,134 @@ def test_auto_sync_error_retry_and_conflict():
     assert transfer.call_count == 2
     assert worker.status["outcome"] == "full_sync_required"
     assert "success_unix" not in worker.status
+
+
+def _tutor_candidate(name: str = "chosen", deck: str = "Tutor") -> int:
+    from anki_connect_server import mcp_server as m
+
+    if not m.find_cards("Front:anchor"):
+        m.add_note("Default", "Basic", {"Front": "anchor", "Back": "old"})
+    m.create_deck(deck)
+    m.add_note(deck, "Basic", {"Front": name, "Back": "example"})
+    cid = m.find_cards(f"Front:{name}")[0]
+    head = m.get_next_card(1)
+    assert head and head["cardId"] != cid
+    return cid
+
+
+@pytest.mark.parametrize("ease", [1, 2, 3, 4])
+def test_tutor_native_rating_once(api_wrapper, ease):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from anki_connect_server import mcp_server as m
+
+    cid = _tutor_candidate()
+    token = cast(str, m.get_tutor_card(cid)["review_token"])
+
+    def submit(_: int) -> bool:
+        try:
+            return m.answer_card(cid, ease, 0, token)
+        except ValueError as exc:
+            if "Stale" not in str(exc):
+                raise
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, range(2))) == [False, True]
+    api_wrapper._reopen_collection()
+    rows = m.get_reviews_of_cards([cid])[cid]
+    assert len(rows) == 1 and rows[0]["ease"] == ease
+    assert api_wrapper.col.get_card(cid).reps == 1
+    assert api_wrapper.col.decks.current()["id"] == 1
+    with pytest.raises(ValueError, match="Stale"):
+        m.answer_card(cid, ease, 0, token)
+
+
+@pytest.mark.parametrize("mode", ["suspended", "manual", "sibling", "learning", "review"])
+def test_tutor_ineligible_no_write(api_wrapper, mode):
+    from anki_connect_server import mcp_server as m
+
+    cid = _tutor_candidate()
+    col = api_wrapper.col
+    if mode == "suspended":
+        col.sched.suspend_cards([cid])
+    elif mode in ("manual", "sibling"):
+        col.sched.bury_cards([cid], manual=mode == "manual")
+    else:
+        token = cast(str, m.get_tutor_card(cid)["review_token"])
+        assert m.answer_card(cid, 3 if mode == "learning" else 4, 0, token)
+    card = m.get_cards_info([cid])[0]
+    history = m.get_reviews_of_cards([cid])
+    reason = "suspended|buried|not due"
+    with pytest.raises(ValueError, match=reason):
+        m.get_tutor_card(cid)
+    with pytest.raises(ValueError, match=reason):
+        m.answer_card(cid, 2, cast(int, card["reps"]), cast(str, card["review_token"]))
+    assert m.get_reviews_of_cards([cid]) == history
+    assert m.get_cards_info([cid])[0] == card
+
+
+@pytest.mark.parametrize("queue", [0, 2, 3])
+def test_tutor_last_slot_rechecked(api_wrapper, queue):
+    from anki_connect_server import mcp_server as m
+
+    c = api_wrapper.col
+    first = _tutor_candidate("first")
+    second = _tutor_candidate("second")
+    if queue:
+        for cid in (first, second):
+            card = c.get_card(cid)
+            card.type = 2 if queue == 2 else 1
+            card.queue = queue
+            card.due = c.sched.today
+            card.left = 1001
+            card.ivl = 10
+            c.update_card(card)
+    cfg = c.decks.get_config(1)
+    cfg["rev" if queue else "new"]["perDay"] = 1
+    c.decks.update_config(cfg)
+    # Choose the second card despite only one slot. The first token stays
+    # current, but Anki must have accounted for the other answer.
+    token = cast(str, m.get_tutor_card(first)["review_token"])
+    assert m.answer_card(second, 4, 0, cast(str, m.get_tutor_card(second)["review_token"]))
+    with pytest.raises(ValueError, match="limit"):
+        m.answer_card(first, 4, 0, token)
+    assert m.get_reviews_of_cards([first])[first] == []
+
+
+def test_tutor_parent_limit(api_wrapper):
+    from anki_connect_server import mcp_server as m
+
+    c = api_wrapper.col
+    cid = _tutor_candidate(deck="Parent::Child")
+    parent = c.decks.by_name("Parent")
+    parent["newLimit"] = 0
+    c.decks.save(parent)
+    with pytest.raises(ValueError, match="limit"):
+        m.get_tutor_card(cid)
+
+
+def test_tutor_same_deck_outside_limited_queue(api_wrapper):
+    from anki_connect_server import mcp_server as m
+
+    c = api_wrapper.col
+    cfg = c.decks.get_config(1)
+    cfg["new"]["perDay"] = 1
+    c.decks.update_config(cfg)
+    cid = _tutor_candidate(deck="Default")
+    token = cast(str, m.get_tutor_card(cid)["review_token"])
+    assert m.answer_card(cid, 4, 0, token)
+    assert m.get_next_card(1) is None
+    assert m.get_reviews_of_cards([cid])[cid][0]["ease"] == 4
+
+
+def test_tutor_review_limit_caps_new(api_wrapper):
+    from anki_connect_server import mcp_server as m
+
+    cid = _tutor_candidate()
+    c = api_wrapper.col
+    cfg = c.decks.get_config(1)
+    cfg["rev"]["perDay"] = 0
+    c.decks.update_config(cfg)
+    with pytest.raises(ValueError, match="limit"):
+        m.get_tutor_card(cid)
