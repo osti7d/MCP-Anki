@@ -30,6 +30,7 @@ from anki_connect_server.sync import (
     CollectionSyncOutcome,
     CollectionSyncResult,
     DownloadReason,
+    FullSyncRequiredError,
     MediaSyncResult,
     SyncError,
     SyncResult,
@@ -235,7 +236,7 @@ class AnkiWrapper:
                 status = self.col.media_sync_status()
             except Exception as e:
                 logger.warning(f"media_sync_status poll failed: {type(e).__name__}: {e}")
-                return MediaSyncResult()
+                raise SyncError("Media sync completion could not be verified") from e
             counters = self._media_counters(status)
             if counters != latest and any(counters):
                 checked, added, removed = counters
@@ -263,6 +264,7 @@ class AnkiWrapper:
         endpoint: str | None = None,
         *,
         progress: SyncProgressCallback | None = None,
+        allow_full_sync: bool = True,
     ) -> SyncResult:
         if not self._sync_lock.acquire(blocking=False):
             raise SyncError("A synchronization is already in progress")
@@ -290,6 +292,16 @@ class AnkiWrapper:
             # Honor a sync endpoint redirect before any full download.
             if result.new_endpoint:
                 auth.endpoint = result.new_endpoint
+
+            if not allow_full_sync and result.required in (
+                SyncCollectionResponse.FULL_SYNC,
+                SyncCollectionResponse.FULL_UPLOAD,
+                SyncCollectionResponse.FULL_DOWNLOAD,
+            ):
+                raise FullSyncRequiredError(
+                    "One-way sync required. Stopped before full transfer. "
+                    "Back up both collections and obtain explicit approval before proceeding."
+                )
 
             # sync_collection() returns FULL_SYNC when incompatible changes
             # require a one-way full replacement. In the default mode we
@@ -1801,7 +1813,10 @@ class AnkiWrapper:
         # status are surfaced when the underlying version provides them, and
         # omitted otherwise instead of returning always-empty strings
         # (E2E P3-9).
-        result: JsonObject = {"required": getattr(status, "required", 0)}
+        required = getattr(status, "required", None)
+        if required not in (0, 1, 2):
+            raise SyncError("Unknown sync requirement")
+        result: JsonObject = {"required": required}
         for key in ("server", "status"):
             value = getattr(status, key, None)
             if value:

@@ -590,3 +590,41 @@ class TestSyncResultStructure:
         assert dumped["collection"]["outcome"] == "downloaded"
         assert dumped["collection"]["download_reason"] == "conflict"
         assert dumped["server_message"] == "redirected"
+
+
+@pytest.mark.parametrize(
+    "required",
+    [
+        SyncCollectionResponse.FULL_SYNC,
+        SyncCollectionResponse.FULL_DOWNLOAD,
+        SyncCollectionResponse.FULL_UPLOAD,
+    ],
+)
+def test_mcp_stops_before_one_way_transfer(patched_config, required):
+    from anki_connect_server import mcp_server
+
+    col, _, _ = _make_mock_col(required)
+    with (
+        _make_wrapper(col) as wrapper,
+        patch.object(mcp_server, "get_anki_wrapper", return_value=wrapper),
+    ):
+        with pytest.raises(SyncError, match="One-way sync required"):
+            mcp_server.sync()
+    col.close_for_full_sync.assert_not_called()
+    col.full_upload_or_download.assert_not_called()
+
+
+def test_media_poll_failure_is_not_completion(patched_config):
+    col, _, _ = _make_mock_col(SyncCollectionResponse.NO_CHANGES)
+    col.media_sync_status.side_effect = RuntimeError("offline")
+    with _make_wrapper(col) as wrapper:
+        with pytest.raises(SyncError, match="media remains incomplete"):
+            wrapper.sync_to_ankiweb()
+
+
+def test_missing_status_is_not_no_changes(patched_config):
+    col, _, _ = _make_mock_col(SyncCollectionResponse.NO_CHANGES)
+    col.sync_status.return_value = object()
+    with _make_wrapper(col) as wrapper:
+        with pytest.raises(SyncError, match="Unknown sync requirement"):
+            wrapper.sync_status()
